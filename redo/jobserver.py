@@ -307,7 +307,32 @@ def _wait(want_token, max_delay):
     assert rfds
     assert state.is_flushed()
     _debug('_tokenfds=%r; jfds=%r\n' % (_tokenfds, _waitfds))
-    r, w, x = select.select(rfds, [], [], max_delay)
+    # Cap the select() timeout so we can periodically check for children
+    # that have exited (zombie) even though their watching pipe fd is still
+    # open.  This happens when a grandchild process inherits the pipe's
+    # write end and outlives the direct child (eg. a credential helper or
+    # other background daemon spawned by a command in a .do script).
+    effective_delay = max_delay
+    if effective_delay is None or effective_delay > 1.0:
+        effective_delay = 1.0
+    r, w, x = select.select(rfds, [], [], effective_delay)
+    # If select() found nothing, check for zombie children whose pipe fds
+    # were leaked to other processes.
+    if not r:
+        for fd in list(_waitfds.keys()):
+            pd = _waitfds[fd]
+            try:
+                pid, status = os.waitpid(pd.pid, os.WNOHANG)
+            except ChildProcessError:
+                pid, status = pd.pid, 0
+            if pid:
+                _debug("zombie: %r (pipe fd leaked to another process)\n"
+                       % pd.name)
+                if os.WIFEXITED(status):
+                    pd.rv = os.WEXITSTATUS(status)
+                else:
+                    pd.rv = -os.WTERMSIG(status)
+                r.append(fd)
     _debug('readable: %r\n' % (r,))
     for fd in r:
         if fd == _tokenfds[0]:
@@ -330,14 +355,15 @@ def _wait(want_token, max_delay):
                     _release_except_mine()
             os.close(fd)
             del _waitfds[fd]
-            rv = os.waitpid(pd.pid, 0)
-            assert rv[0] == pd.pid
-            _debug("done1: rv=%r\n" % (rv,))
-            rv = rv[1]
-            if os.WIFEXITED(rv):
-                pd.rv = os.WEXITSTATUS(rv)
-            else:
-                pd.rv = -os.WTERMSIG(rv)
+            if pd.rv is None:
+                rv = os.waitpid(pd.pid, 0)
+                assert rv[0] == pd.pid
+                _debug("done1: rv=%r\n" % (rv,))
+                rv = rv[1]
+                if os.WIFEXITED(rv):
+                    pd.rv = os.WEXITSTATUS(rv)
+                else:
+                    pd.rv = -os.WTERMSIG(rv)
             _debug("done2: rv=%d\n" % pd.rv)
             pd.donefunc(pd.name, pd.rv)
 
